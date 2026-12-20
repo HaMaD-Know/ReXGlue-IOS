@@ -158,7 +158,7 @@ final class TestRunner: ObservableObject {
             self.appendLog("--- [6/6] Option A: Full ReXGlue Runtime + TestGame (main thread) ---")
             DispatchQueue.main.async {
                 self.statusBanner = "Running ReXGlue + SDL3 + Vulkan window test..."
-                let rexOk = selftest_rexglue_all(cb, 4)
+                let rexOk = selftest_rexglue_all(cb, 4) != 0
                 if !rexOk && self.optAStatus == .pass {
                     self.optAStatus = .fail
                     self.optADetail += " (runtime window FAILED)"
