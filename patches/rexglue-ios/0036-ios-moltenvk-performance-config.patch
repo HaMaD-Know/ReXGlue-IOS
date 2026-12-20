@@ -1,31 +1,24 @@
-From 02996dc216830801d9274f9f62542695d7483999 Mon Sep 17 00:00:00 2001
-From: YOUR GITHUB NAME <YOUR GITHUB EMAIL>
-Date: Sun, 20 Dec 2026 17:39:26 +0530
-Subject: [PATCH 36/39] iOS patch 0036-ios-moltenvk-performance-config
-
----
- src/gpu/xenos/host/vulkan/vulkan_moltenvk.cpp | 16 ++++++++++++++++
- 1 file changed, 16 insertions(+)
-
 diff --git a/src/gpu/xenos/host/vulkan/vulkan_moltenvk.cpp b/src/gpu/xenos/host/vulkan/vulkan_moltenvk.cpp
-index caea636..ac0f74a 100644
+index caea636..b4ed769 100644
 --- a/src/gpu/xenos/host/vulkan/vulkan_moltenvk.cpp
 +++ b/src/gpu/xenos/host/vulkan/vulkan_moltenvk.cpp
-@@ -169,6 +169,13 @@ void SetIfUnset(std::string_view name, const fs::path& value) {
+@@ -169,6 +169,15 @@ void SetIfUnset(std::string_view name, const fs::path& value) {
    }
  }
  
++#if REX_PLATFORM_IOS
 +void SetEnvIfUnset(std::string_view name, std::string_view value) {
 +  auto current = rex::platform::GetEnvironmentValue(name);
 +  if (!current || current->empty()) {
 +    rex::platform::SetEnvironmentValue(name, std::string(value));
 +  }
 +}
++#endif
 +
  }  // namespace
  
  MacOSVulkanRuntimePaths DetectMacOSVulkanRuntimePaths() {
-@@ -204,6 +211,15 @@ void ConfigureMacOSVulkanEnvironment(const MacOSVulkanRuntimePaths& paths) {
+@@ -204,6 +213,15 @@ void ConfigureMacOSVulkanEnvironment(const MacOSVulkanRuntimePaths& paths) {
      SetIfUnset("VK_DRIVER_FILES", paths.moltenvk_icd);
      SetIfUnset("VK_ICD_FILENAMES", paths.moltenvk_icd);
    }
@@ -41,6 +34,3 @@ index caea636..ac0f74a 100644
  }
  
  }  // namespace rex::gpu::vulkan
--- 
-2.55.0.windows.5
-
