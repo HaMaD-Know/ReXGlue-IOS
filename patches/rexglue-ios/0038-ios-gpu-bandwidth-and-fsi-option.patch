@@ -1,0 +1,62 @@
+From 66086aaf9b44b93be6d023fb1cb85ec2900a5bae Mon Sep 17 00:00:00 2001
+From: YOUR GITHUB NAME <YOUR GITHUB EMAIL>
+Date: Sun, 20 Dec 2026 17:41:56 +0530
+Subject: [PATCH 38/39] iOS patch 0038-ios-gpu-bandwidth-and-fsi-option
+
+---
+ src/gpu/xenos/vulkan/render_target_cache.cpp | 10 +++++++++-
+ src/gpu/xenos/xenos_settings.h               |  3 ++-
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 2cbdf83..8581c8b 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -14,6 +14,7 @@
+ #include <bit>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>  // iOS patch 0038
+ #include <cstring>
+ #include <format>
+ #include <iterator>
+@@ -187,7 +188,14 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
+       device_properties.fragmentStoresAndAtomics && device_properties.sampleRateShading &&
+       device_properties.standardSampleLocations &&
+       shared_memory_binding_count < device_properties.maxPerStageDescriptorStorageBuffers;
+-  if (command_processor_.GetVulkanSettings().render_target_path.Get() == "fsi") {
++  static const bool auto_fsi_env = [] {
++    const char* v = std::getenv("REX_IOS_AUTO_FSI");
++    return v && v[0] == '1';
++  }();
++  const std::string requested_rt_path =
++      command_processor_.GetVulkanSettings().render_target_path.Get();
++  if (requested_rt_path == "fsi" || requested_rt_path == "auto" ||
++      (requested_rt_path.empty() && auto_fsi_env)) {
+     path_ = Path::kPixelShaderInterlock;
+   } else {
+     path_ = Path::kHostRenderTargets;
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index d8f88a2..a6d840d 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -12,6 +12,7 @@
+ 
+ #include <string>
+ 
++#include <rex/platform.h>
+ #include <rex/setting.h>
+ #include <rex/types.h>
+ 
+@@ -89,7 +90,7 @@ class XenosSettings : public SettingOwner {
+               "Convert float24 depth in pixel shader");
+   REX_SETTING(bool, depth_transfer_not_equal_test, true,
+               "Use the not equal test for depth transfer");
+-  REX_SETTING(bool, gamma_render_target_as_unorm16, true,
++  REX_SETTING(bool, gamma_render_target_as_unorm16, !REX_PLATFORM_IOS,
+               "Use R16G16B16A16_UNORM for gamma render targets (more accurate than sRGB)");
+   REX_SETTING(bool, snorm16_render_target_full_range, true,
+               "Use full range for SNORM16 render targets");
+-- 
+2.55.0.windows.5
+

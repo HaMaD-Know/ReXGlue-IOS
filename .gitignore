@@ -1,0 +1,13 @@
+build/
+*.xcodeproj/
+*.xcworkspace/
+*.ipa
+*.sha256
+*.dSYM/
+*.o
+*.dylib
+App/RuntimeHost/
+App/Generated/
+__pycache__/
+*.pyc
+.DS_Store

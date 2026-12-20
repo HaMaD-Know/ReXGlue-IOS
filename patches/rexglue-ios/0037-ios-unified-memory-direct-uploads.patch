@@ -1,0 +1,278 @@
+From 6f6e3237b5387e0580db99585be9cd3d90ec48b4 Mon Sep 17 00:00:00 2001
+From: YOUR GITHUB NAME <YOUR GITHUB EMAIL>
+Date: Sun, 20 Dec 2026 17:41:27 +0530
+Subject: [PATCH 37/39] iOS patch 0037-ios-unified-memory-direct-uploads
+
+---
+ src/gpu/xenos/command_processor.h      |   3 +-
+ src/gpu/xenos/shared_memory.cpp        |  20 ++++-
+ src/gpu/xenos/shared_memory.h          |   6 ++
+ src/gpu/xenos/vulkan/shared_memory.cpp | 102 +++++++++++++++++++++++--
+ src/gpu/xenos/vulkan/shared_memory.h   |   5 ++
+ 5 files changed, 127 insertions(+), 9 deletions(-)
+
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index c01a427..37c10c1 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -58,7 +58,8 @@ namespace rex::gpu {
+  * written although the exports did not change them; patch 0034: 32 microseconds of GPU work
+  * (timestamps), 33 timed submissions, 34 texture load dispatches, 35 texture KB loaded;
+  * patch 0035: 36 textures created, 37 destroyed by the memory limit, 38 texture invalidations
+- * by CPU writes, 39 by GPU writes, 40 texture cache MB (level).
++ * by CPU writes, 39 by GPU writes, 40 texture cache MB (level);
++ * patch 0037: 41 direct unified-memory upload calls, 42 direct-uploaded pages.
+  */
+ inline std::atomic<uint64_t> diag_gpu_counters[48];
+ // iOS patch 0029/0030: speed test, the GPU work left out (0 none, 1 pixels of draws, 2 draw
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 28f1fa7..45d07a1 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -255,10 +255,14 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
+   u32 page_last = end >> page_size_log2_;
+ 
+   FireWatches(page_first, page_last, true);
++  NotePagesReferencedByGPU(page_first, page_last);
+ 
+   MarkRangeValid(start, length, true);
+ }
+ 
++void SharedMemory::NotePagesReferencedByGPU([[maybe_unused]] u32 page_first,
++                                            [[maybe_unused]] u32 page_last) {}
++
+ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_allocations,
+                                                     [[maybe_unused]] u32 length_allocations) {
+   REX_ASSERT_ALWAYS(
+@@ -442,6 +446,10 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+                    static_cast<u32>(upload_ranges_.size()));
+ 
+   if (upload_ranges_.empty()) {
++    for (const std::pair<u32, u32>& range : merged_ranges) {
++      NotePagesReferencedByGPU(range.first >> page_size_log2_,
++                               (range.first + range.second - 1) >> page_size_log2_);
++    }
+     return true;
+   }
+ 
+@@ -516,7 +524,17 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+     diag_gpu_counters[30].fetch_add(added, std::memory_order_relaxed);
+   }
+ 
+-  return UploadRanges(upload_ranges_);
++  bool uploaded = UploadRanges(upload_ranges_);
++  if (uploaded) {
++    for (const std::pair<u32, u32>& range : merged_ranges) {
++      NotePagesReferencedByGPU(range.first >> page_size_log2_,
++                               (range.first + range.second - 1) >> page_size_log2_);
++    }
++    for (const std::pair<u32, u32>& range : upload_ranges_) {
++      NotePagesReferencedByGPU(range.first, range.first + range.second - 1);
++    }
++  }
++  return uploaded;
+ }
+ 
+ bool SharedMemory::RequestRange(u32 start, u32 length) {
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index 9e62ebe..02432d5 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -150,6 +150,12 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    */
+   virtual bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) = 0;
+ 
++  /**
++   * iOS patch 0037: records that GPU commands in the current submission reference these pages,
++   * so unified-memory backends only direct-write pages no longer in flight on the GPU.
++   */
++  virtual void NotePagesReferencedByGPU(u32 page_first, u32 page_last);
++
+  private:
+   IPhysicalMemory& physical_memory_;
+   IPhysicalWriteWatch& write_watch_;
+diff --git a/src/gpu/xenos/vulkan/shared_memory.cpp b/src/gpu/xenos/vulkan/shared_memory.cpp
+index 7b91460..be40922 100644
+--- a/src/gpu/xenos/vulkan/shared_memory.cpp
++++ b/src/gpu/xenos/vulkan/shared_memory.cpp
+@@ -10,11 +10,13 @@
+  */
+ 
+ #include <algorithm>
++#include <cstdlib>  // iOS patch 0037
+ #include <cstring>
+ #include <utility>
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include "gpu/xenos/command_processor.h"  // iOS patch 0037: diagnostics counters
+ #include "gpu/xenos/vulkan/command_processor.h"
+ #include "gpu/xenos/vulkan/deferred_command_buffer.h"
+ #include "gpu/xenos/vulkan/shared_memory.h"
+@@ -105,9 +107,18 @@ bool VulkanSharedMemory::Initialize() {
+     }
+     VkMemoryRequirements buffer_memory_requirements;
+     dfn.vkGetBufferMemoryRequirements(device, buffer_, &buffer_memory_requirements);
+-    if (!rex::bit_scan_forward(buffer_memory_requirements.memoryTypeBits &
+-                                   vulkan_device->GetMemoryTypes().device_local,
+-                               &buffer_memory_type_)) {
++    // iOS patch 0037: prefer unified device-local + host-coherent memory (Apple Silicon) so idle
++    // pages can be updated via direct memcpy without breaking the active Vulkan render pass.
++    const u32 unified_types = buffer_memory_requirements.memoryTypeBits &
++                              vulkan_device->GetMemoryTypes().device_local &
++                              vulkan_device->GetMemoryTypes().host_visible &
++                              vulkan_device->GetMemoryTypes().host_coherent;
++    bool is_unified_host_coherent = false;
++    if (rex::bit_scan_forward(unified_types, &buffer_memory_type_)) {
++      is_unified_host_coherent = true;
++    } else if (!rex::bit_scan_forward(buffer_memory_requirements.memoryTypeBits &
++                                          vulkan_device->GetMemoryTypes().device_local,
++                                      &buffer_memory_type_)) {
+       REXGPU_ERROR(
+           "Shared memory: Failed to get a device-local Vulkan memory type for "
+           "the buffer");
+@@ -147,6 +158,17 @@ bool VulkanSharedMemory::Initialize() {
+       Shutdown();
+       return false;
+     }
++    if (is_unified_host_coherent) {
++      if (dfn.vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped_memory_) ==
++          VK_SUCCESS) {
++        page_last_gpu_submission_.assign(kBufferSize >> GetPageSizeLog2(), 0);
++        REXGPU_INFO(
++            "Shared memory: Mapped {} MB unified host-coherent Vulkan buffer for direct uploads",
++            kBufferSize >> 20);
++      } else {
++        mapped_memory_ = nullptr;
++      }
++    }
+   }
+ 
+   last_usage_ = Usage::kTransferDestination;
+@@ -168,6 +190,11 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
+   const VkDevice device = vulkan_device->GetDevice();
+ 
+   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buffer_);
++  if (mapped_memory_ != nullptr && !buffer_memory_.empty()) {
++    dfn.vkUnmapMemory(device, buffer_memory_[0]);
++    mapped_memory_ = nullptr;
++  }
++  page_last_gpu_submission_.clear();
+   for (VkDeviceMemory memory : buffer_memory_) {
+     dfn.vkFreeMemory(device, memory, nullptr);
+   }
+@@ -252,15 +279,76 @@ bool VulkanSharedMemory::AllocateSparseHostGPUMemoryRange(u32 offset_allocations
+   return true;
+ }
+ 
++void VulkanSharedMemory::NotePagesReferencedByGPU(u32 page_first, u32 page_last) {
++  if (page_last_gpu_submission_.empty() || page_first >= page_last_gpu_submission_.size()) {
++    return;
++  }
++  page_last = std::min(page_last, static_cast<u32>(page_last_gpu_submission_.size() - 1));
++  const u64 sub = command_processor_.GetCurrentSubmission();
++  for (u32 p = page_first; p <= page_last; ++p) {
++    if (page_last_gpu_submission_[p] < sub) {
++      page_last_gpu_submission_[p] = sub;
++    }
++  }
++}
++
+ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
+   if (upload_page_ranges.empty()) {
+     return true;
+   }
++  // iOS patch 0037: pages that are not referenced by any in-flight GPU submission can be copied
++  // directly into the unified host-coherent shared memory buffer without a transfer barrier or
++  // render-pass break. Pages still in flight fall back to the existing staging copy path.
++  static const bool direct_upload_allowed = [] {
++    const char* v = std::getenv("REX_IOS_DIRECT_UPLOAD");
++    return !(v && v[0] == '0');
++  }();
++  std::vector<std::pair<u32, u32>> staged_ranges;
++  const std::vector<std::pair<u32, u32>>* ranges_to_stage = &upload_page_ranges;
++  if (direct_upload_allowed && mapped_memory_ != nullptr && !page_last_gpu_submission_.empty()) {
++    const u64 completed = command_processor_.GetCompletedSubmission();
++    std::vector<std::pair<u32, u32>> direct_ranges;
++    auto append_range = [](std::vector<std::pair<u32, u32>>& out, u32 page) {
++      if (!out.empty() && out.back().first + out.back().second == page) {
++        ++out.back().second;
++      } else {
++        out.emplace_back(page, 1u);
++      }
++    };
++    for (const auto& range : upload_page_ranges) {
++      const u32 end = range.first + range.second;
++      for (u32 p = range.first; p < end; ++p) {
++        const bool can_direct =
++            p < page_last_gpu_submission_.size() && page_last_gpu_submission_[p] <= completed;
++        append_range(can_direct ? direct_ranges : staged_ranges, p);
++      }
++    }
++    if (!direct_ranges.empty()) {
++      u64 direct_pages = 0;
++      for (const auto& range : direct_ranges) {
++        const u32 byte_offset = range.first << GetPageSizeLog2();
++        const u32 byte_size = range.second << GetPageSizeLog2();
++        const u8* upload_source = GetPhysicalForRead(GetMemory(), byte_offset, byte_size);
++        if (!upload_source) {
++          return false;
++        }
++        std::memcpy(static_cast<u8*>(mapped_memory_) + byte_offset, upload_source, byte_size);
++        MarkRangeValid(byte_offset, byte_size, false);
++        direct_pages += range.second;
++      }
++      diag_gpu_counters[41].fetch_add(1, std::memory_order_relaxed);
++      diag_gpu_counters[42].fetch_add(direct_pages, std::memory_order_relaxed);
++    }
++    if (staged_ranges.empty()) {
++      return true;
++    }
++    ranges_to_stage = &staged_ranges;
++  }
+   // The ranges are sorted, so front and back bound the barrier.
+   Use(Usage::kTransferDestination,
+-      std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
+-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
+-                      upload_page_ranges.front().first)
++      std::make_pair(ranges_to_stage->front().first << GetPageSizeLog2(),
++                     (ranges_to_stage->back().first + ranges_to_stage->back().second -
++                      ranges_to_stage->front().first)
+                          << GetPageSizeLog2()));
+   command_processor_.SubmitBarriers(true);
+   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+@@ -268,7 +356,7 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
+   bool successful = true;
+   upload_regions_.clear();
+   VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
+-  for (auto upload_range : upload_page_ranges) {
++  for (auto upload_range : *ranges_to_stage) {
+     u32 upload_range_start = upload_range.first;
+     u32 upload_range_length = upload_range.second;
+     while (upload_range_length) {
+diff --git a/src/gpu/xenos/vulkan/shared_memory.h b/src/gpu/xenos/vulkan/shared_memory.h
+index e3040bf..7f085fc 100644
+--- a/src/gpu/xenos/vulkan/shared_memory.h
++++ b/src/gpu/xenos/vulkan/shared_memory.h
+@@ -57,6 +57,7 @@ class VulkanSharedMemory : public SharedMemory {
+   bool AllocateSparseHostGPUMemoryRange(u32 offset_allocations, u32 length_allocations) override;
+ 
+   bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) override;
++  void NotePagesReferencedByGPU(u32 page_first, u32 page_last) override;
+ 
+  private:
+   void GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,
+@@ -75,6 +76,10 @@ class VulkanSharedMemory : public SharedMemory {
+ 
+   std::unique_ptr<gpu::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+   std::vector<VkBufferCopy> upload_regions_;
++
++  // iOS patch 0037: persistently mapped unified device-local + host-coherent backing buffer.
++  void* mapped_memory_ = nullptr;
++  std::vector<u64> page_last_gpu_submission_;
+ };
+ 
+ }  // namespace rex::gpu::vulkan
+-- 
+2.55.0.windows.5
+

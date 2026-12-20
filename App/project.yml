@@ -1,0 +1,62 @@
+name: ReXGlueIOS
+
+options:
+  bundleIdPrefix: dev.rexglueios
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ARCHS: arm64
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+
+targets:
+  ReXGlueIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: GameController.framework
+      - sdk: AudioToolbox.framework
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: ReXGlue-IOS
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSSupportsGameMode: true
+        CADisableMinimumFrameDurationOnPhone: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: false
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.rexglueios.app
+        PRODUCT_NAME: ReXGlueIOS
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/ReXGlueIOS-Bridging-Header.h
+        GCC_C_LANGUAGE_STANDARD: gnu17
+        CLANG_ENABLE_OBJC_ARC: YES

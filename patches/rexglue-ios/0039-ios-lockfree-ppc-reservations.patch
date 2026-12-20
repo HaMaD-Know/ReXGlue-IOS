@@ -1,0 +1,125 @@
+From b6fd07d8b2413022dca9fe420c44bce969bdb4f1 Mon Sep 17 00:00:00 2001
+From: YOUR GITHUB NAME <YOUR GITHUB EMAIL>
+Date: Sun, 20 Dec 2026 17:42:48 +0530
+Subject: [PATCH 39/39] iOS patch 0039-ios-lockfree-ppc-reservations
+
+---
+ src/ppc/dispatch.cpp | 75 +++++++++++++++++++++++++++++---------------
+ 1 file changed, 49 insertions(+), 26 deletions(-)
+
+diff --git a/src/ppc/dispatch.cpp b/src/ppc/dispatch.cpp
+index 5587c53..2123589 100644
+--- a/src/ppc/dispatch.cpp
++++ b/src/ppc/dispatch.cpp
+@@ -57,59 +57,82 @@ void LongJump(u32 address, int value) {
+ 
+ namespace {
+ 
+-// iOS patch 0023: reservation granules (128 bytes, as on the Xenon) hashed into stripes, each
+-// with a small spin lock and a version incremented by every successful store conditional.
++// iOS patch 0023/0039: reservation granules (128 bytes, as on the Xenon) hashed into stripes,
++// using a lock-free seqlock version counter (even = unlocked, odd = writer active).
++// ReserveLoad performs zero atomic writes (pure acquire loads), and StoreConditional fails
++// immediately if any other thread touched or is touching the same granule.
+ constexpr u32 kReservationStripes = 4096;
+ struct alignas(64) ReservationStripe {
+-  std::atomic<u32> lock{0};
+-  u32 version = 0;
++  std::atomic<u64> version{0};
+ };
+ ReservationStripe g_reservation_stripes[kReservationStripes];
+ struct Reservation {
+   u32 address = 0xFFFFFFFFu;
+-  u32 version = 0;
++  u64 version = 0;
+ };
+ thread_local Reservation t_reservation;
+ 
++inline void CpuYield() {
++#if defined(__aarch64__)
++  asm volatile("yield" ::: "memory");
++#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
++  __builtin_ia32_pause();
++#else
++  std::this_thread::yield();
++#endif
++}
++
+ ReservationStripe& StripeOf(u32 guest_address) {
+   return g_reservation_stripes[(guest_address >> 7) & (kReservationStripes - 1)];
+ }
+ 
+-struct StripeLock {
+-  ReservationStripe& stripe;
+-  explicit StripeLock(ReservationStripe& s) : stripe(s) {
+-    for (u32 spins = 0; stripe.lock.exchange(1, std::memory_order_acquire); ++spins) {
+-      while (stripe.lock.load(std::memory_order_relaxed)) {
+-        if (++spins > 64) std::this_thread::yield();
+-      }
+-    }
+-  }
+-  ~StripeLock() { stripe.lock.store(0, std::memory_order_release); }
+-};
+-
+ template <typename T>
+ T ReserveLoadImpl(T* host, u32 guest_address) {
+   ReservationStripe& stripe = StripeOf(guest_address);
+-  StripeLock lock(stripe);
+-  t_reservation = {guest_address, stripe.version};
+-  return reinterpret_cast<std::atomic<T>*>(host)->load(std::memory_order_acquire);
++  u32 spins = 0;
++  while (true) {
++    const u64 v1 = stripe.version.load(std::memory_order_acquire);
++    if ((v1 & 1u) != 0) {
++      if (++spins > 64) {
++        std::this_thread::yield();
++      } else {
++        CpuYield();
++      }
++      continue;
++    }
++    const T val = reinterpret_cast<std::atomic<T>*>(host)->load(std::memory_order_relaxed);
++    std::atomic_thread_fence(std::memory_order_acquire);
++    const u64 v2 = stripe.version.load(std::memory_order_relaxed);
++    if (v1 == v2) {
++      t_reservation = {guest_address, v1};
++      return val;
++    }
++  }
+ }
+ 
+ template <typename T>
+ bool StoreConditionalImpl(T* host, u32 guest_address, T expected, T value) {
+   ReservationStripe& stripe = StripeOf(guest_address);
+-  StripeLock lock(stripe);
+   const Reservation held = t_reservation;
+   t_reservation.address = 0xFFFFFFFFu;  // a store conditional always ends the reservation
+-  if (held.address != guest_address || held.version != stripe.version) {
++  if (held.address != guest_address) {
++    return false;
++  }
++  u64 v = held.version;
++  if ((v & 1u) != 0) {
+     return false;
+   }
+-  if (!reinterpret_cast<std::atomic<T>*>(host)->compare_exchange_strong(
+-          expected, value, std::memory_order_acq_rel, std::memory_order_acquire)) {
++  // Claim the stripe (even -> odd). If another thread changed or claimed it, fail immediately.
++  if (!stripe.version.compare_exchange_strong(v, v + 1, std::memory_order_acquire,
++                                              std::memory_order_relaxed)) {
+     return false;
+   }
+-  ++stripe.version;
+-  return true;
++  const bool ok = reinterpret_cast<std::atomic<T>*>(host)->compare_exchange_strong(
++      expected, value, std::memory_order_acq_rel, std::memory_order_acquire);
++  // Release the stripe: advance by +2 on success (invalidating all concurrent reservations),
++  // or restore v on failure.
++  stripe.version.store(ok ? (v + 2) : v, std::memory_order_release);
++  return ok;
+ }
+ 
+ }  // namespace
+-- 
+2.55.0.windows.5
+

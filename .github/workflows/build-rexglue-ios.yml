@@ -1,0 +1,205 @@
+name: Build ReXGlue-IOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  REXGLUE_REF: ebac1cf0d04bab0042a5dd6148b34ab3953e9c0d
+  IOS_DEPLOYMENT_TARGET: "17.0"
+  REXGLUE_CONFIG: Release
+  IPA_NAME: ReXGlue-IOS-v0.1.0-unsigned.ipa
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out ReXGlue-IOS
+        uses: actions/checkout@v4
+        with:
+          path: project
+
+      - name: Check out ReXGlue SDK at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: rexglue/rexglue-sdk
+          ref: ${{ env.REXGLUE_REF }}
+          submodules: recursive
+          path: rexglue-sdk
+
+      - name: Select newest Xcode
+        run: |
+          newest=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$newest" ]; then sudo xcode-select -s "$newest/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Set up toolchain
+        uses: ./rexglue-sdk/.github/actions/setup-toolchain
+        with:
+          platform: mac-arm64
+
+      - name: Download pinned Vulkan Memory Allocator header
+        env:
+          VMA_REF: v3.3.0
+          VMA_SHA256: 90ce12fc4a2466235a09ae02905dd0c13aee80c1bbf11b331ab61230c2ceb112
+        run: |
+          inc="$RUNNER_TEMP/vma/include"; mkdir -p "$inc"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$inc/vk_mem_alloc.h" \
+            "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/${VMA_REF}/include/vk_mem_alloc.h"
+          echo "${VMA_SHA256}  $inc/vk_mem_alloc.h" | shasum -a 256 -c -
+          echo "VMA_INC=$inc" >> "$GITHUB_ENV"
+
+      - name: Apply all 39 iOS patches (0001-0039)
+        working-directory: rexglue-sdk
+        run: |
+          count=0
+          for p in ../project/patches/rexglue-ios/*.patch; do
+            echo "== $(basename "$p")"
+            git apply --whitespace=nowarn "$p"
+            count=$((count + 1))
+          done
+          echo "Applied $count patches"
+          test "$count" -eq 39
+
+      - name: Build ReXGlue for iOS arm64
+        run: |
+          set -o pipefail
+          cmake -S rexglue-sdk -B build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" -DCMAKE_BUILD_TYPE="$REXGLUE_CONFIG" \
+            -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_CXX_STANDARD=23 -DCMAKE_C_FLAGS="-march=armv8-a" -DCMAKE_CXX_FLAGS="-march=armv8-a" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_VMA_INCLUDE_DIR="$VMA_INC" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            2>&1 | tail -30
+          cmake --build build-ios --parallel 2>&1 | tail -30
+          echo "--- libraries built:"; ls rexglue-sdk/out/ios-arm64/
+          if [ "$REXGLUE_CONFIG" = Debug ]; then echo "REX_SFX=d" >> "$GITHUB_ENV"; else echo "REX_SFX=" >> "$GITHUB_ENV"; fi
+
+      - name: Recompile synthetic Xbox 360 test program
+        run: |
+          host="$RUNNER_TEMP/host-build.txt"
+          if ! { cmake -S rexglue-sdk -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                   -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+                   -DCMAKE_CXX_STANDARD=23 -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF \
+                   -DREXGLUE_VMA_INCLUDE_DIR="$VMA_INC" && cmake --build build-host --parallel; } > "$host" 2>&1; then
+            tail -60 "$host"
+            exit 1
+          fi
+          rexglue=$(find build-host rexglue-sdk/out -type f -name rexglue -perm -u+x 2>/dev/null | head -1)
+          test -n "$rexglue" || { echo "::error::rexglue recompiler not built"; exit 1; }
+          rexglue="$PWD/$rexglue"
+          game="$RUNNER_TEMP/testgame"
+          python3 project/Tools/make_test_xex.py "$game"
+          (cd "$game" && "$rexglue" codegen testgame_manifest.toml) > "$RUNNER_TEMP/codegen.txt" 2>&1 || true
+          tail -30 "$RUNNER_TEMP/codegen.txt"
+          test -f "$game/generated/default/testgame_init.h"
+          echo "TESTGAME=$game" >> "$GITHUB_ENV"
+
+      - name: Build ReXGlue host bridge (librexgluehost.dylib)
+        run: |
+          set -e
+          lib=rexglue-sdk/out/ios-arm64
+          objs="$RUNNER_TEMP/bridge-objects"
+          gen="$TESTGAME/generated/default"
+          python3 project/Tools/build_host_bridge.py build-ios "$objs" --include "$gen" \
+            project/App/HostBridge/RexHeadlessHost.cpp
+          python3 project/Tools/build_host_bridge.py build-ios "$objs" --include "$gen" \
+            --recomp "$gen/testgame_pch.h" "$gen"/*.cpp
+          extra=""
+          [ -f "$lib/librexppc$REX_SFX.dylib" ] && extra="-lrexppc$REX_SFX"
+          xcrun -sdk iphoneos clang++ -dynamiclib -arch arm64 \
+            -miphoneos-version-min="$IOS_DEPLOYMENT_TARGET" \
+            "$objs"/*.o -L"$lib" -lrexapp$REX_SFX -lrexkernel$REX_SFX -lrexbase$REX_SFX $extra \
+            -install_name @rpath/librexgluehost.dylib -Wl,-rpath,@loader_path \
+            -o "$RUNNER_TEMP/librexgluehost.dylib"
+          nm -gU "$RUNNER_TEMP/librexgluehost.dylib" | grep -E ' _nfsmw_rexhost_(headless|window|memory|all)$'
+          otool -L "$RUNNER_TEMP/librexgluehost.dylib"
+
+      - name: Build libMoltenVK.dylib for iOS
+        run: |
+          mvk=$(find "$VULKAN_SDK" -path '*MoltenVK.xcframework/ios-arm64/libMoltenVK.a' | head -1)
+          test -n "$mvk" || { echo "::error::libMoltenVK.a for iOS arm64 not found"; exit 1; }
+          echo "Using $mvk"
+          xcrun -sdk iphoneos clang++ -dynamiclib -arch arm64 \
+            -miphoneos-version-min="$IOS_DEPLOYMENT_TARGET" \
+            -Wl,-all_load "$mvk" \
+            -framework Metal -framework Foundation -framework QuartzCore -framework IOSurface \
+            -framework CoreGraphics -framework UIKit \
+            -install_name @rpath/libMoltenVK.dylib -o "$RUNNER_TEMP/libMoltenVK.dylib"
+          nm -gU "$RUNNER_TEMP/libMoltenVK.dylib" | grep -E ' _vkGetInstanceProcAddr$'
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build ReXGlue-IOS universal app (arm64, unsigned)
+        working-directory: project/App
+        run: |
+          set -o pipefail
+          mkdir -p RuntimeHost
+          cp ../../rexglue-sdk/cmake/rexglue_host_alloc_stub.cpp RuntimeHost/RexHostAllocStub.cpp
+          xcodegen generate --spec project-runtime.yml
+          xcodebuild -project ReXGlueIOS.xcodeproj -target ReXGlueIOS -configuration Release \
+            -sdk iphoneos SYMROOT="$PWD/build" \
+            REXGLUE_INCLUDE="$GITHUB_WORKSPACE/rexglue-sdk/include" \
+            REXGLUE_LIBDIR="$GITHUB_WORKSPACE/rexglue-sdk/out/ios-arm64" \
+            REXGLUE_BASE_LIB="rexbase$REX_SFX" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tail -40
+          bin="build/Release-iphoneos/ReXGlueIOS.app/ReXGlueIOS"
+          nm -gU "$bin" | grep -E ' __Znwm$| __ZdlPv$' || { echo "::error::allocator forwarders missing"; exit 1; }
+          otool -L "$bin" | grep -q "librexbase$REX_SFX.dylib" || { echo "::error::app missing librexbase link"; exit 1; }
+
+      - name: Embed and verify runtime libraries
+        run: |
+          app="project/App/build/Release-iphoneos/ReXGlueIOS.app"
+          fw="$app/Frameworks"; mkdir -p "$fw"
+          cp rexglue-sdk/out/ios-arm64/librex*.dylib "$fw/"
+          cp rexglue-sdk/out/ios-arm64/libSDL3$REX_SFX.0.dylib "$fw/"
+          cp "$RUNNER_TEMP/libMoltenVK.dylib" "$fw/"
+          cp "$RUNNER_TEMP/librexgluehost.dylib" "$fw/"
+          mkdir -p "$app/TestGame" && cp "$TESTGAME/default.xex" "$app/TestGame/"
+          for f in "$fw"/*.dylib; do
+            install_name_tool -add_rpath @loader_path "$f" 2>/dev/null || true
+            codesign --force --sign - "$f" >/dev/null
+          done
+          if ! otool -l "$app/ReXGlueIOS" | grep -A2 LC_RPATH | grep -q '@executable_path/Frameworks'; then
+            install_name_tool -add_rpath @executable_path/Frameworks "$app/ReXGlueIOS"
+          fi
+          missing=0
+          for f in "$fw"/*.dylib; do
+            plat=$(xcrun vtool -show-build "$f" | awk '/platform/{print $2; exit}')
+            echo "  $(basename "$f")  $(du -h "$f" | cut -f1)  $(lipo -archs "$f")  $plat"
+            [ "$plat" = "IOS" ] || { echo "    NOT AN iOS BINARY"; missing=1; }
+            for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep '^@rpath/'); do
+              [ -f "$fw/${dep#@rpath/}" ] || { echo "    missing dependency ${dep}"; missing=1; }
+            done
+          done
+          echo "App size: $(du -sh "$app" | cut -f1)"
+          exit $missing
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R project/App/build/Release-iphoneos/ReXGlueIOS.app dist/Payload/
+          (cd dist && zip -qry "$IPA_NAME" Payload)
+          (cd dist && shasum -a 256 "$IPA_NAME" | tee "$IPA_NAME.sha256")
+          ls -lh dist
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReXGlue-IOS-v0.1.0-unsigned-ipa
+          path: |
+            dist/ReXGlue-IOS-v0.1.0-unsigned.ipa
+            dist/ReXGlue-IOS-v0.1.0-unsigned.ipa.sha256
+          retention-days: 30
